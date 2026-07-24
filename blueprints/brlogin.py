@@ -202,13 +202,20 @@ def _complete_login(auth_token, username, broker, feed_token=None, user_id=None)
     return handle_auth_success(auth_token, username, broker, feed_token=feed_token, user_id=user_id)
 
 
+def _has_fresh_oauth():
+    """BharatAlgo patch: the callback carries a new OAuth token (renewal), not a page revisit."""
+    a = request.args
+    return bool(a.get("tokenId") or a.get("token_id") or a.get("code")
+                or a.get("request_token") or a.get("request-token"))
+
+
 def _broker_callback(broker, para=None):
     logger.info(f"Broker callback initiated for: {broker}")
     logger.debug("Session keys: %s", sorted(session.keys()))
     logger.info(f"Session has user key: {'user' in session}")
 
     # Special handling for brokers that come from external auth and might lose session
-    if broker in ("compositedge", "iiflcapital") and "user" not in session:
+    if broker in ("compositedge", "iiflcapital", "dhan") and "user" not in session:
         # Session will be established after successful auth token validation
         logger.info(f"{broker} callback without session - will establish session after auth")
     # Special handling for mstock POST - check session but provide better error instead of redirect
@@ -221,7 +228,9 @@ def _broker_callback(broker, para=None):
             logger.warning(f"User not in session for {broker} callback, redirecting to login")
             return redirect(url_for("auth.login"))
 
-    if session.get("logged_in") and session.get("broker") == broker:
+    if session.get("logged_in") and session.get("broker") == broker and not _has_fresh_oauth():
+        # BharatAlgo patch: a fresh OAuth answer (e.g. Dhan tokenId) is a token renewal; skipping
+        # it left an expired broker token in the auth DB while OpenAlgo itself stayed "up".
         # Already logged in to this broker: nothing to do here. A login to
         # another broker goes on: it is the switch the trader confirmed on
         # Select Broker, and it needs a login started there like any other.
@@ -1234,7 +1243,7 @@ def _broker_callback(broker, para=None):
         # For brokers that have user_id and feed_token from authenticate_broker
         if broker in ["angel", "compositedge", "pocketful", "definedge", "dhan", "motilal", "rmoney", "iiflcapital", "nuvama"]:
             # For OAuth brokers, handle missing session user
-            if broker in ("compositedge", "iiflcapital") and "user" not in session:
+            if broker in ("compositedge", "iiflcapital", "dhan") and "user" not in session:
                 # Get the admin user from the database
                 from database.user_db import find_user_by_username
 
