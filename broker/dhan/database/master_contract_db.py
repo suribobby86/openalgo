@@ -1,6 +1,7 @@
 # database/master_contract_db.py
 
 import gzip
+import hashlib
 import http.client
 import io
 import json
@@ -11,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import requests
-from sqlalchemy import Column, Float, Index, Integer, Sequence, String
+from sqlalchemy import Column, Float, Index, Integer, Sequence, String, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import scoped_session, sessionmaker
 
@@ -21,6 +22,90 @@ from extensions import socketio  # Import SocketIO
 from utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+_SYMTOKEN_INSERT_COLS = (
+    "symbol",
+    "brsymbol",
+    "name",
+    "exchange",
+    "brexchange",
+    "token",
+    "expiry",
+    "strike",
+    "lotsize",
+    "instrumenttype",
+    "tick_size",
+)
+_SOURCE_STATE_NAME = "dhan_master.source.json"
+
+
+def _package_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def _tmp_dir() -> Path:
+    env = os.getenv("OPENALGO_TMP_DIR") or os.getenv("OPENALGO_DATA_DIR")
+    if env:
+        path = Path(env)
+        if os.getenv("OPENALGO_DATA_DIR") and not os.getenv("OPENALGO_TMP_DIR"):
+            path = path / "tmp"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    path = _package_root() / "tmp"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _sqlite_dir() -> Path:
+    db_url = os.getenv("DATABASE_URL") or "sqlite:///db/openalgo.db"
+    if db_url.startswith("sqlite:///"):
+        raw = db_url.replace("sqlite:///", "", 1)
+        if raw.startswith("/"):
+            return Path(raw).parent
+        return (_package_root() / raw).resolve().parent
+    return _package_root() / "db"
+
+
+def _source_state_path() -> Path:
+    return _sqlite_dir() / _SOURCE_STATE_NAME
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_source_state() -> dict:
+    path = _source_state_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _store_source_state(digest: str, rows: int, nbytes: int) -> None:
+    path = _source_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "sha256": digest,
+        "rows": rows,
+        "bytes": nbytes,
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _symtoken_count() -> int:
+    try:
+        with engine.connect() as conn:
+            return int(conn.execute(text("SELECT COUNT(*) FROM symtoken")).scalar() or 0)
+    except Exception:
+        return 0
 
 
 DATABASE_URL = os.getenv("DATABASE_URL")  # Replace with your database path
@@ -97,22 +182,64 @@ def replace_symtoken_from_dataframe(df):
     breaks /expiry, /optionchain, and Strategy Builder ("Option chain not
     loaded yet"). Keep delete+insert in one transaction so a failure rolls
     back to the previous symbol set.
+
+    Drop non-PK indexes for the load, insert via DB-API executemany, then
+    rebuild indexes. ORM bulk_insert_mappings of 200k+ rows on /mnt/c SQLite
+    has taken 10–15 minutes; this path is minutes faster on ext4.
     """
     logger.info("Performing atomic Symtoken replace")
-    data_dict = df.to_dict(orient="records")
-    if not data_dict:
+    missing = [col for col in _SYMTOKEN_INSERT_COLS if col not in df.columns]
+    if missing:
+        raise RuntimeError(f"Processed master contract missing columns: {missing}")
+
+    work = df.loc[:, list(_SYMTOKEN_INSERT_COLS)].copy()
+    if work.empty:
         raise RuntimeError("Cannot replace symtoken with empty dataframe")
 
+    work["strike"] = pd.to_numeric(work["strike"], errors="coerce")
+    work["tick_size"] = pd.to_numeric(work["tick_size"], errors="coerce")
+    work["lotsize"] = pd.to_numeric(work["lotsize"], errors="coerce").fillna(0).astype(int)
+    for col in (
+        "symbol",
+        "brsymbol",
+        "name",
+        "exchange",
+        "brexchange",
+        "token",
+        "expiry",
+        "instrumenttype",
+    ):
+        work[col] = work[col].where(work[col].notna(), None)
+        work[col] = work[col].map(lambda v: None if v is None else str(v))
+
+    rows = list(work.itertuples(index=False, name=None))
+    placeholders = ",".join("?" * len(_SYMTOKEN_INSERT_COLS))
+    insert_sql = (
+        f"INSERT INTO symtoken ({', '.join(_SYMTOKEN_INSERT_COLS)}) VALUES ({placeholders})"
+    )
+
+    # Drop any pending ORM transaction so the raw load owns the write lock.
+    db_session.rollback()
     try:
-        SymToken.query.delete()
-        # Chunk bulk inserts — single 200k+ mapping can hold a write lock for
-        # minutes on /mnt/c SQLite and starve the live OpenAlgo process.
-        chunk_size = 5000
-        for i in range(0, len(data_dict), chunk_size):
-            db_session.bulk_insert_mappings(SymToken, data_dict[i : i + chunk_size])
-        db_session.commit()
+        with engine.begin() as conn:
+            indexes = conn.execute(
+                text(
+                    "SELECT name, sql FROM sqlite_master "
+                    "WHERE type='index' AND tbl_name='symtoken' AND sql IS NOT NULL"
+                )
+            ).fetchall()
+            for name, _sql in indexes:
+                conn.execute(text(f'DROP INDEX IF EXISTS "{name}"'))
+            conn.execute(text("DELETE FROM symtoken"))
+            raw = conn.connection.dbapi_connection
+            raw.execute("PRAGMA temp_store=MEMORY")
+            raw.executemany(insert_sql, rows)
+            for _name, sql in indexes:
+                if sql:
+                    conn.execute(text(sql))
+        db_session.expire_all()
         logger.info(
-            f"Atomic symtoken replace completed successfully with {len(data_dict)} records."
+            f"Atomic symtoken replace completed successfully with {len(rows)} records."
         )
     except Exception as e:
         logger.exception(f"Error during atomic symtoken replace: {e}")
@@ -605,23 +732,45 @@ def delete_dhan_temp_data(output_path):
 def master_contract_download():
     logger.info("Downloading Master Contract")
 
-    # Prefer package-relative tmp so cwd does not matter (service / WSL)
-    package_root = Path(__file__).resolve().parents[3]
-    output_path = str(package_root / "tmp")
+    output_path = str(_tmp_dir())
     os.makedirs(output_path, exist_ok=True)
     try:
         # Download + parse first; only touch DB after a valid dataframe exists.
         # Use atomic replace so a failed insert cannot leave symtoken empty
         # (that is what surfaces as "Option chain not loaded yet" in Strategy Builder).
         download_csv_dhan_data(output_path)
+        csv_path = Path(output_path) / "master.csv"
+        digest = _sha256_file(csv_path) if csv_path.is_file() else ""
+        existing = _load_source_state()
+        existing_rows = _symtoken_count()
+        if (
+            digest
+            and existing.get("sha256") == digest
+            and existing_rows > 0
+        ):
+            logger.info(
+                "Dhan master CSV unchanged (%s..., %s existing rows) — skipping DB replace",
+                digest[:12],
+                existing_rows,
+            )
+            delete_dhan_temp_data(output_path)
+            return socketio.emit(
+                "master_contract_download",
+                {
+                    "status": "success",
+                    "message": (
+                        f"Master contract unchanged ({existing_rows} rows, hash {digest[:12]})"
+                    ),
+                },
+            )
+
         token_df = process_dhan_csv(output_path)
         if token_df is None or len(token_df) == 0:
             raise RuntimeError("Processed Dhan master contract dataframe is empty")
         replace_symtoken_from_dataframe(token_df)
+        if digest:
+            _store_source_state(digest, rows=len(token_df), nbytes=csv_path.stat().st_size)
         delete_dhan_temp_data(output_path)
-        # token_df['token'] = pd.to_numeric(token_df['token'], errors='coerce').fillna(-1).astype(int)
-
-        # token_df = token_df.drop_duplicates(subset='symbol', keep='first')
 
         return socketio.emit(
             "master_contract_download",
