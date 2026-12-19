@@ -295,6 +295,11 @@ def create_app():
 
     app.register_blueprint(api_v1_bp)
 
+    # BharatAlgo patch: gzip + ETag for large JSON API responses (option chain etc.)
+    from utils.api_compression import init_api_compression
+
+    init_api_compression(app)
+
     # Pull openstatz in on a background thread. It costs about 1.4s, almost all
     # of it matplotlib and seaborn behind its plotting module, which the
     # portfolio feature never uses -- every chart is drawn in the browser.
