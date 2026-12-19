@@ -51,6 +51,26 @@ from utils.thread_safe_cache import LockedTTLCache
 
 logger = get_logger(__name__)
 
+
+def normalize_expiry_formats(expiry_date: str) -> tuple[str, str]:
+    """BharatAlgo patch: return (DDMMMYY, DD-MMM-YY) for any expiry an API caller sends.
+
+    The /expiry API answers DD-MMM-YY (11-AUG-26) while the chain/strike lookups slice
+    DDMMMYY positionally; a dashed expiry produced '11--AU-G-26' and empty strikes.
+    """
+    raw = (expiry_date or "").strip().upper().replace(" ", "")
+    if not raw:
+        return "", ""
+    if "-" in raw:
+        parts = [p for p in raw.split("-") if p]
+        if len(parts) >= 3:
+            day, mon, year = parts[0].zfill(2), parts[1][:3], parts[2][-2:]
+            return f"{day}{mon}{year}", f"{day}-{mon}-{year}"
+    compact = raw.replace("-", "")
+    if len(compact) >= 7:
+        return compact, f"{compact[:2]}-{compact[2:5]}-{compact[5:7]}"
+    return compact, compact
+
 # ============================================================================
 # STRIKES CACHE - In-Memory Cache for Ultra-Fast Lookups
 # ============================================================================
@@ -573,7 +593,8 @@ def _query_available_strikes(
     """Read the sorted strikes for one underlying, expiry and type from SymToken."""
     # Convert expiry from DDMMMYY to DD-MMM-YY format used in database
     # e.g., "28OCT25" -> "28-OCT-25"
-    expiry_formatted = f"{expiry_date[:2]}-{expiry_date[2:5]}-{expiry_date[5:]}"
+    _exp_compact, expiry_formatted = normalize_expiry_formats(expiry_date)  # BharatAlgo patch
+    expiry_date = _exp_compact
 
     if exchange.upper() in CRYPTO_EXCHANGES:
         # CRYPTO canonical format: BTC28FEB2580000CE (Indian F&O-style, no dashes)

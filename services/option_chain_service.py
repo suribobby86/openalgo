@@ -67,6 +67,7 @@ from services.option_symbol_service import (
     find_atm_strike_from_actual,
     get_available_strikes,
     get_option_exchange,
+    normalize_expiry_formats,
     no_underlying_future_message,
     parse_underlying_symbol,
     resolve_underlying_quote,
@@ -162,7 +163,8 @@ def get_option_symbols_for_chain(
 
     # Convert expiry format for database lookup (DDMMMYY -> DD-MMM-YY)
     # e.g., "28FEB25" -> "28-FEB-25"
-    expiry_db_fmt = f"{expiry_date[:2]}-{expiry_date[2:5]}-{expiry_date[5:]}".upper()
+    expiry_date, expiry_db_fmt = normalize_expiry_formats(expiry_date)  # BharatAlgo patch
+    expiry_db_fmt = expiry_db_fmt.upper()
 
     for strike_info in strikes_with_labels:
         strike = strike_info["strike"]
@@ -415,7 +417,7 @@ def get_option_chain(
     try:
         # Step 1: Parse underlying symbol
         base_symbol, embedded_expiry = parse_underlying_symbol(underlying)
-        final_expiry = embedded_expiry or expiry_date
+        final_expiry = normalize_expiry_formats(embedded_expiry or expiry_date)[0]  # BharatAlgo patch
 
         if not final_expiry:
             return False, {"status": "error", "message": "Expiry date is required."}, 400
